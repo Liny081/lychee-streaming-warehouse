@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>广西特色农产品（荔枝）电商实时监控大屏</title>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5.4.3/dist/echarts.min.js"></script>
+<style>
+    *{margin:0;padding:0;box-sizing:border-box;color:#e8f3ff;font-family:"Microsoft YaHei",Arial,sans-serif}
+    body{background:radial-gradient(1200px 600px at 50% -10%,#123a72 0%,#0c1735 45%,#070e21 100%);padding:18px 22px 22px;min-height:100vh}
+    .title{text-align:center;font-size:28px;font-weight:700;letter-spacing:2px;color:#4ac7ff;text-shadow:0 0 18px rgba(74,199,255,.55)}
+    .subtitle{text-align:center;font-size:13px;color:#7ea6d8;margin:6px 0 16px}
+    .subtitle b{color:#4ac7ff}
+    .cards{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:16px}
+    .card{background:linear-gradient(180deg,rgba(28,60,116,.75),rgba(14,32,68,.75));border:1px solid #1b4788;border-radius:10px;padding:16px 18px;position:relative;overflow:hidden}
+    .card:before{content:"";position:absolute;left:0;top:0;width:4px;height:100%;background:#4ac7ff;box-shadow:0 0 12px #4ac7ff}
+    .card h3{font-size:14px;font-weight:400;color:#89c8ff;margin-bottom:10px}
+    .num{font-size:30px;font-weight:700;color:#fff;font-family:"DIN Alternate","Arial Narrow",Arial}
+    .num small{font-size:14px;color:#7ea6d8;margin-left:6px;font-weight:400}
+    .warn .num{color:#ff9a9a}
+    .warn:before{background:#ff6b6b;box-shadow:0 0 12px #ff6b6b}
+    .row{display:grid;grid-template-columns:repeat(12,1fr);gap:16px;margin-bottom:16px}
+    .panel{background:rgba(20,44,88,.55);border:1px solid #1b4788;border-radius:10px;padding:12px 14px}
+    .panel h3{font-size:15px;color:#89c8ff;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center}
+    .panel h3 span{font-size:12px;color:#5f8fc4;font-weight:400}
+    .span7{grid-column:span 7}.span5{grid-column:span 5}
+    .span4{grid-column:span 4}.span3{grid-column:span 3}.span8{grid-column:span 8}
+    #chartTrend,#chartCat,#chartCity,#chartPie,#chartHour,#chartForecast{height:300px}
+    .alert-box{height:300px;overflow:auto;font-size:13px}
+    .alert-head,.alert-item{display:grid;grid-template-columns:1.4fr 1.6fr .8fr .9fr 1.4fr;gap:6px;padding:7px 6px;border-bottom:1px solid rgba(34,68,119,.8)}
+    .alert-head{color:#7ea6d8;font-size:12px;position:sticky;top:0;background:#12294f;z-index:2}
+    .alert-item{color:#ffb3b3}
+    .alert-item span:nth-child(5){color:#ff8888}
+    .empty{color:#5f8fc4;text-align:center;padding:26px 0}
+    ::-webkit-scrollbar{width:6px}::-webkit-scrollbar-thumb{background:#1b4788;border-radius:3px}
+</style>
+</head>
+<body>
+    <div class="title">广西特色农产品（荔枝）电商实时监控大屏</div>
+    <div class="subtitle">Kafka → Spark Structured Streaming → Hive 四层数仓 → MySQL → Flask → ECharts ｜
+        数据刷新：<b id="updated">--</b> ｜ 每 3 秒自动刷新</div>
+
+    <div class="cards">
+        <div class="card"><h3>实时成交金额（元）</h3><div class="num" id="totalAmount">0.00</div></div>
+        <div class="card"><h3>实时订单量（笔）</h3><div class="num" id="orderCnt">0</div></div>
+        <div class="card"><h3>客单价（元/笔）</h3><div class="num" id="avgAmount">0.00</div></div>
+        <div class="card warn"><h3>异常订单数（笔）</h3><div class="num" id="abnormalCnt">0</div></div>
+    </div>
+
+    <div class="row">
+        <div class="panel span7"><h3>近 5 日成交金额 / 订单量趋势 <span>离线 ADS 层</span></h3><div id="chartTrend"></div></div>
+        <div class="panel span5"><h3>品类（荔枝品种）销量排行 <span>DWS 层聚合</span></h3><div id="chartCat"></div></div>
+    </div>
+
+    <div class="row">
+        <div class="panel span5"><h3>分时段交易看板（24 小时） <span>拓展任务②</span></h3><div id="chartHour"></div></div>
+        <div class="panel span7"><h3>品类销量短时预测 <span>拓展任务① 线性回归预测下一时段</span></h3><div id="chartForecast"></div></div>
+    </div>
+
+    <div class="row">
+        <div class="panel span4"><h3>地市订单分布 <span>DWS 层聚合</span></h3><div id="chartCity"></div></div>
+        <div class="panel span3"><h3>品类占比 <span>按订单量</span></h3><div id="chartPie"></div></div>
+        <div class="panel span5"><h3>异常订单告警列表 <span>实时告警（最近 20 条）</span></h3>
+            <div class="alert-box">
+                <div class="alert-head"><span>订单号</span><span>商品</span><span>地市</span><span>金额</span><span>异常原因</span></div>
+                <div id="alertList"><div class="empty">暂无异常订单</div></div>
+            </div>
+        </div>
+    </div>
+
+<script>
+const params = new URLSearchParams(location.search);
+const API_BASE = params.get('api') || 'http://192.168.88.151:5000';
+const REFRESH_MS = 3000;
+const AXIS = {axisLine:{lineStyle:{color:'#2b5c9e'}},axisLabel:{color:'#9dc2e8',fontSize:11},splitLine:{lineStyle:{color:'rgba(43,92,158,.35)'}}};
+
+const chartTrend = echarts.init(document.getElementById('chartTrend'));
+const chartCat = echarts.init(document.getElementById('chartCat'));
+const chartCity = echarts.init(document.getElementById('chartCity'));
+const chartPie = echarts.init(document.getElementById('chartPie'));
+const chartHour = echarts.init(document.getElementById('chartHour'));
+const chartForecast = echarts.init(document.getElementById('chartForecast'));
+
+function fmtMoney(v){ return (Number(v)||0).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2}); }
+function fmtInt(v){ return (Number(v)||0).toLocaleString('zh-CN'); }
+
+function renderTrend(d){
+    const t = d.dayTrend || {x:[],y:[],order:[]};
+    chartTrend.setOption({
+        tooltip:{trigger:'axis'},
+        legend:{data:['成交金额','订单量'],textStyle:{color:'#9dc2e8'},top:0,right:0},
+        grid:{left:52,right:52,top:36,bottom:28},
+        xAxis:{type:'category',data:t.x||[],...AXIS},
+        yAxis:[
+            {type:'value',name:'金额(元)',nameTextStyle:{color:'#9dc2e8'},...AXIS},
+            {type:'value',name:'订单量',nameTextStyle:{color:'#9dc2e8'},...AXIS,splitLine:{show:false}}
+        ],
+        series:[
+            {name:'成交金额',type:'line',smooth:true,symbolSize:8,data:t.y||[],
+             itemStyle:{color:'#4ac7ff'},areaStyle:{color:'rgba(74,199,255,.22)'}},
+            {name:'订单量',type:'bar',yAxisIndex:1,barWidth:18,data:t.order||[],
+             itemStyle:{color:'rgba(56,176,222,.55)',borderRadius:[4,4,0,0]}}
+        ]
+    });
+}
+
+function renderCategory(list){
+    const top = (list||[]).slice(0,10).reverse();
+    chartCat.setOption({
+        tooltip:{trigger:'axis',axisPointer:{type:'shadow'}},
+        grid:{left:76,right:56,top:16,bottom:16},
+        xAxis:{type:'value',...AXIS},
+        yAxis:{type:'category',data:top.map(i=>i.name),...AXIS},
+        series:[{type:'bar',data:top.map(i=>i.value),barWidth:14,
+                 itemStyle:{color:new echarts.graphic.LinearGradient(0,0,1,0,[{offset:0,color:'#1b6fb8'},{offset:1,color:'#4ac7ff'}]),borderRadius:[0,6,6,0]},
+                 label:{show:true,position:'right',color:'#9dc2e8',fontSize:11}}]
+    });
+}
+
+function renderCity(list){
+    chartCity.setOption({
+        tooltip:{trigger:'item',formatter:'{b}：{c} 笔（{d}%）'},
+        legend:{type:'scroll',orient:'vertical',right:0,top:'center',textStyle:{color:'#9dc2e8',fontSize:11},itemWidth:10,itemHeight:10},
+        series:[{type:'pie',radius:['38%','66%'],center:['36%','52%'],
+                 label:{show:false},labelLine:{show:false},
+                 data:list||[],itemStyle:{borderColor:'#0c1735',borderWidth:2}}]
+    });
+}
+
+function renderPie(list){
+    const top = (list||[]).slice(0,6);
+    chartPie.setOption({
+        tooltip:{trigger:'item',formatter:'{b}：{d}%'},
+        legend:{bottom:0,textStyle:{color:'#9dc2e8',fontSize:11},itemWidth:10,itemHeight:10},
+        series:[{type:'pie',radius:['40%','62%'],center:['50%','44%'],
+                 label:{color:'#9dc2e8',fontSize:11,formatter:'{b}\n{d}%'},labelLine:{length:8,length2:6},
+                 data:top.map(i=>({name:i.name,value:i.value})),
+                 itemStyle:{borderColor:'#0c1735',borderWidth:2}}]
+    });
+}
+
+function renderHourly(d){
+    const h = d.hourly || {hours:[],hourCount:[]};
+    chartHour.setOption({
+        tooltip:{trigger:'axis'},
+        grid:{left:48,right:16,top:20,bottom:24},
+        xAxis:{type:'category',data:h.hours||[],...AXIS},
+        yAxis:{type:'value',name:'订单量',nameTextStyle:{color:'#9dc2e8'},...AXIS},
+        series:[{type:'bar',data:h.hourCount||[],barWidth:'55%',
+                 itemStyle:{color:new echarts.graphic.LinearGradient(0,0,0,1,[{offset:0,color:'#4ac7ff'},{offset:1,color:'#15507f'}]),borderRadius:[4,4,0,0]}}]
+    });
+}
+
+function renderForecast(d){
+    const f = d.forecast || {x:[],series:[]};
+    const colors = ['#4ac7ff','#5ce1a6','#ffc861'];
+    chartForecast.setOption({
+        tooltip:{trigger:'axis'},
+        legend:{data:(f.series||[]).map(i=>i.name),textStyle:{color:'#9dc2e8'},top:0,right:0},
+        grid:{left:52,right:20,top:34,bottom:24},
+        xAxis:{type:'category',data:f.x||[],axisLabel:{color:'#9dc2e8',fontSize:10,rotate:30},axisLine:{lineStyle:{color:'#2b5c9e'}}},
+        yAxis:{type:'value',name:'订单量',nameTextStyle:{color:'#9dc2e8'},...AXIS},
+        series:(f.series||[]).map((i,idx)=>({
+            name:i.name,type:'line',smooth:true,symbolSize:6,data:i.data,
+            itemStyle:{color:colors[idx%colors.length]},
+            markLine:idx===0?{silent:true,symbol:'none',lineStyle:{color:'#ff9a9a',type:'dashed'},
+                label:{formatter:'预测起点',color:'#ff9a9a',fontSize:11},
+                data:[{xAxis:(f.x||[]).length-2}]}:undefined
+        }))
+    });
+}
+
+function renderAlerts(list){
+    const box = document.getElementById('alertList');
+    if(!list || !list.length){ box.innerHTML = '<div class="empty">暂无异常订单</div>'; return; }
+    box.innerHTML = list.map(a=>`<div class="alert-item">
+        <span>${a.order_id||'-'}</span>
+        <span>${a.product_name||'-'}</span>
+        <span>${a.city||'-'}</span>
+        <span>${fmtMoney(a.amount)}</span>
+        <span>${a.reason||'-'}</span></div>`).join('');
+}
+
+function render(d){
+    const rt = d.realtime || {};
+    document.getElementById('totalAmount').textContent = fmtMoney(rt.total_amount);
+    document.getElementById('orderCnt').textContent = fmtInt(rt.order_cnt);
+    document.getElementById('avgAmount').textContent = fmtMoney(rt.avg_amount);
+    document.getElementById('abnormalCnt').textContent = fmtInt(rt.abnormal_cnt);
+    document.getElementById('updated').textContent = d.updated || rt.order_time || '--';
+    renderTrend(d);
+    renderCategory(d.category);
+    renderCity(d.area);
+    renderPie(d.category);
+    renderHourly(d);
+    renderForecast(d);
+    renderAlerts(d.alerts);
+}
+
+function fetchData(){
+    fetch(API_BASE + '/api/eshop_data')
+        .then(res=>res.json())
+        .then(data=>render(data))
+        .catch(err=>{
+            console.error('接口请求失败：',err);
+            document.getElementById('updated').textContent = '接口连接失败：' + API_BASE;
+        });
+}
+fetchData();
+setInterval(fetchData, REFRESH_MS);
+window.addEventListener('resize',()=>{
+    chartTrend.resize();chartCat.resize();chartCity.resize();chartPie.resize();
+    chartHour.resize();chartForecast.resize();
+});
+</script>
+</body>
+</html>
